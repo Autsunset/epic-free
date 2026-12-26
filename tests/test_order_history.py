@@ -101,6 +101,33 @@ async def test_order_history_rejects_invalid_payload():
         await _fetch_order_history(page)
 
 
+async def test_get_resumes_checkout_via_saved_account_without_clicking_twice(monkeypatch):
+    from epic_free.epic import auth
+
+    monkeypatch.setattr(auth.settings, "EPIC_EMAIL", "person@example.com")
+    monkeypatch.setattr(
+        EpicGames, "_is_device_not_supported_visible", AsyncMock(return_value=False)
+    )
+    product = "https://store.epicgames.com/en-US/p/game"
+    page, card, _ = make_page(product)
+    page.wait_for_timeout = AsyncMock()
+
+    async def click_get(**kwargs):
+        page.url = "https://www.epicgames.com/id/login"
+
+    async def transition(*args, **kwargs):
+        page.url = SWITCH_URL if page.url.endswith("/id/login") else product
+
+    page.wait_for_function.side_effect = transition
+    button = SimpleNamespace(
+        scroll_into_view_if_needed=AsyncMock(), click=AsyncMock(side_effect=click_get)
+    )
+    assert await EpicGames(page)._click_purchase_button(page, button, product)
+    button.click.assert_awaited_once()
+    card.click.assert_awaited_once()
+    assert page.url == product
+
+
 async def test_history_used_for_initial_filter_and_checkout_verification(monkeypatch):
     from epic_free.epic import store
 

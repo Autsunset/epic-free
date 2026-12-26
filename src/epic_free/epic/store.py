@@ -42,26 +42,54 @@ PURCHASE_IFRAME_SELECTOR = (
     "//iframe[contains(@id, 'webPurchaseContainer') or contains(@src, 'purchase')]"
 )
 CHECKOUT_BUTTON_TEXTS = ("PLACE ORDER", "ADD TO LIBRARY")
+PRODUCT_SIDEBAR = 'main section[class*="sidebar" i]:visible'
+OWNERSHIP_LABELS = {
+    "IN LIBRARY",
+    "OWNED",
+    "IN YOUR LIBRARY",
+    "ALREADY OWNED",
+    "VIEW IN LIBRARY",
+    "GO TO LIBRARY",
+    "YOU OWN THIS GAME",
+    "YOU ALREADY OWN THIS GAME",
+}
 PurchaseContainer = FrameLocator | Frame | Page
+
+
+def _unavailable_reason(text: str) -> str | None:
+    text = " ".join(text.upper().split())
+    if "UNAVAILABLE" in text:
+        if "PLATFORM OR REGION" in text:
+            return "unavailable on this platform or in this region"
+        return "unavailable"
+    if "COMING SOON" in text:
+        return "coming soon"
+    return None
+
+
+async def _select_saved_account_if_needed(page: Page) -> bool:
+    """Handle Epic's account chooser during both order lookup and checkout."""
+    current = urlsplit(page.url)
+    if current.hostname == "www.epicgames.com" and current.path == "/id/login":
+        await page.wait_for_function(
+            "() => location.pathname !== '/id/login'", timeout=10000
+        )
+        current = urlsplit(page.url)
+    if current.hostname != "www.epicgames.com" or current.path != "/id/login/switch-account":
+        return False
+
+    await page.locator('[role="button"][id^="account-"]').first.wait_for(
+        state="visible", timeout=10000
+    )
+    if not await EpicAuthorization(page)._select_saved_account():
+        raise RuntimeError("Epic account selection is unavailable")
+    return True
 
 
 async def _fetch_order_history(page: Page) -> dict:
     """Read the first order-history page, completing the saved-account handoff if needed."""
     await page.goto(URL_ORDER_HISTORY, wait_until="domcontentloaded", timeout=15000)
-    current = urlsplit(page.url)
-    if current.hostname == "www.epicgames.com" and current.path == "/id/login":
-        await page.wait_for_function(
-            """() => location.pathname === '/id/login/switch-account'
-                || location.pathname === '/account/v2/payment/ajaxGetOrderHistory'""",
-            timeout=10000,
-        )
-        current = urlsplit(page.url)
-    if current.hostname == "www.epicgames.com" and current.path == "/id/login/switch-account":
-        await page.locator('[role="button"][id^="account-"]').first.wait_for(
-            state="visible", timeout=10000
-        )
-        if not await EpicAuthorization(page)._select_saved_account():
-            raise RuntimeError("Epic account selection is unavailable")
+    if await _select_saved_account_if_needed(page):
         await page.wait_for_function(
             """() => location.hostname === 'accounts.epicgames.com'
                 && location.pathname === '/account/v2/payment/ajaxGetOrderHistory'""",
@@ -89,10 +117,8 @@ class EpicAgent:
         self.page = page
         self.epic_games = EpicGames(self.page)
         self._promotions: List[PromotionGame] = []
-        self._ctx_cookies_is_available: bool = False
         self._orders: List[OrderItem] = []
         self._namespaces: List[str] = []
-        self._cookies = None
 
     def _needs_privacy_policy_correction(self) -> bool:
         return "/id/login/correction/privacy-policy" in self.page.url
@@ -206,7 +232,7 @@ class EpicAgent:
     async def _check_orders(self):
         await self._sync_order_history()
         self._namespaces = self._namespaces or [order.namespace for order in self._orders]
-        all_promotions = await get_promotions()
+        all_promotions = await get_promotions(raise_on_error=True)
         claimed_promotions = [p for p in all_promotions if p.namespace in self._namespaces]
         self._promotions = [p for p in all_promotions if p.namespace not in self._namespaces]
 
@@ -215,8 +241,12 @@ class EpicAgent:
                 f"Game already claimed previously - title='{promotion.title}' url='{promotion.url}'"
             )
 
-    async def _should_ignore_task(self) -> bool:
-        self._ctx_cookies_is_available = False
+        if not all_promotions:
+            logger.info("No active free games in the Epic promotions feed")
+        elif not self._promotions:
+            logger.success("All week-free games are already in the library")
+
+    async def collect_epic_games(self):
         await self._goto_claim_page()
 
         if self._needs_privacy_policy_correction():
@@ -226,40 +256,17 @@ class EpicAgent:
 
         status = await self._wait_for_claim_page_login_state()
         if status == "false":
-            logger.error("❌ context cookies is not available")
-            return False
-        self._ctx_cookies_is_available = True
-        await self._check_orders()
-        if not self._promotions:
-            return True
-        return False
-
-    async def collect_epic_games(self):
-        if await self._should_ignore_task():
-            logger.success("All week-free games are already in the library")
-            return
-
-        if not self._ctx_cookies_is_available:
             raise RuntimeError("Epic Games session cookies are unavailable after authentication")
 
+        await self._check_orders()
         if not self._promotions:
-            await self._check_orders()
-
-        if not self._promotions:
-            logger.success("All week-free games are already in the library")
             return
 
         for p in self._promotions:
             pj = json.dumps({"title": p.title, "url": p.url}, indent=2, ensure_ascii=False)
             logger.debug(f"Discover promotion \n{pj}")
 
-        if self._promotions:
-            try:
-                await self.epic_games.collect_weekly_games(self._promotions)
-            except Exception as e:
-                logger.exception(e)
-                raise
-
+        await self.epic_games.collect_weekly_games(self._promotions)
         logger.debug("All tasks in the workflow have been completed")
 
 
@@ -304,11 +311,21 @@ class EpicGames:
         return "\n".join(filter(None, chunks))
 
     @staticmethod
+    def _purchase_button(page: Page):
+        legacy = page.locator("button[data-testid='purchase-cta-button']:visible")
+        # The new storefront has no test id. Keep the free price and Get button
+        # in the same product sidebar, away from paid add-ons and recommendations.
+        free_price = page.get_by_text("Free", exact=True).filter(visible=True)
+        sidebar = page.locator(PRODUCT_SIDEBAR).filter(has=free_price)
+        get_button = sidebar.get_by_role("button", name="Get", exact=True)
+        return legacy.or_(get_button).first
+
+    @staticmethod
     async def _purchase_button_text(page: Page) -> str:
-        purchase_btn = page.locator("//button[@data-testid='purchase-cta-button']").first
+        purchase_btn = EpicGames._purchase_button(page)
         with suppress(Exception):
             if await purchase_btn.is_visible(timeout=500):
-                return ((await purchase_btn.text_content()) or "").strip().upper()
+                return await EpicGames._locator_visible_text(purchase_btn, timeout=1000)
         return ""
 
     @staticmethod
@@ -507,15 +524,6 @@ class EpicGames:
 
     @staticmethod
     async def _claim_state_reason(page: Page, url: str) -> str | None:
-        button_claim_markers = [
-            "IN LIBRARY",
-            "OWNED",
-            "IN YOUR LIBRARY",
-            "ALREADY OWNED",
-            "VIEW IN LIBRARY",
-            "GO TO LIBRARY",
-        ]
-
         if URL_CART_SUCCESS in page.url:
             return "cart success URL"
 
@@ -554,24 +562,28 @@ class EpicGames:
             "GO TO LIBRARY",
         ]
 
-        for marker in button_claim_markers:
-            if marker in button_text:
-                return f"purchase button marker '{marker}'"
-
         for primary_marker, secondary_marker in order_popup_markers:
             if primary_marker in combined_text and secondary_marker in combined_text:
                 return (
                     f"checkout order confirmation markers '{primary_marker}' + '{secondary_marker}'"
                 )
 
-        for marker in page_claim_markers:
-            if marker in combined_text:
-                return f"page/frame marker '{marker}'"
+        if _unavailable_reason(button_text) or (
+            "UNAVAILABLE IN YOUR PLATFORM OR REGION" in combined_text
+        ):
+            return None
+
+        if button_text in OWNERSHIP_LABELS:
+            return f"purchase button marker '{button_text}'"
 
         if "GET" == button_text and "DEVICE NOT SUPPORTED" in combined_text:
             logger.warning(
                 f"Page still shows Get and device modal text; claim is not complete - {url=}"
             )
+
+        for marker in page_claim_markers:
+            if marker in combined_text and (marker == "ORDER CONFIRMED" or button_text != "GET"):
+                return f"page/frame marker '{marker}'"
 
         return None
 
@@ -625,9 +637,7 @@ class EpicGames:
                     await page.evaluate("window.stop()")
 
                 if url.rstrip("/") in page.url.rstrip("/"):
-                    purchase_btn = page.locator(
-                        "//button[@data-testid='purchase-cta-button']"
-                    ).first
+                    purchase_btn = EpicGames._purchase_button(page)
                     body_text = ""
                     with suppress(Exception):
                         body_text = await page.locator("body").text_content(timeout=2000) or ""
@@ -729,6 +739,15 @@ class EpicGames:
 
             await page.wait_for_timeout(2500)
 
+            # Get sometimes routes through the saved-account chooser even when
+            # the store reports a valid session. Checkout resumes automatically.
+            if await _select_saved_account_if_needed(page):
+                await page.wait_for_function(
+                    "() => location.hostname === 'store.epicgames.com'", timeout=30000
+                )
+                logger.debug("Returned to Epic Store after selecting the checkout account")
+                return True
+
             if await EpicGames._is_device_not_supported_visible(page):
                 logger.warning(
                     "Device not supported modal appeared after {} click - dismissing - {}",
@@ -813,7 +832,7 @@ class EpicGames:
     async def _log_purchase_button_context(page: Page, purchase_btn, url: str):
         btn_text = ""
         with suppress(Exception):
-            btn_text = ((await purchase_btn.text_content(timeout=1000)) or "").strip()
+            btn_text = ((await purchase_btn.inner_text(timeout=1000)) or "").strip()
 
         disabled = None
         with suppress(Exception):
@@ -837,8 +856,7 @@ class EpicGames:
             container = purchase_btn.locator(
                 "xpath=ancestor::*[self::section or self::aside or self::div][1]"
             )
-            container_text = ((await container.text_content(timeout=1000)) or "").strip()
-            container_text = " ".join(container_text.split())[:800]
+            container_text = ((await container.inner_text(timeout=1000)) or "").strip()[:800]
 
         logger.debug(
             (
@@ -1511,15 +1529,6 @@ class EpicGames:
         has_pending_cart_items = False
         instant_claimed = 0
         failed_urls: List[str] = []
-        owned_markers = [
-            "IN LIBRARY",
-            "OWNED",
-            "ALREADY OWNED",
-            "UNAVAILABLE",
-            "COMING SOON",
-            "IN YOUR LIBRARY",
-            "OWN THIS GAME",
-        ]
 
         for promotion in promotions:
             url = promotion.url
@@ -1543,62 +1552,49 @@ class EpicGames:
             except Exception:
                 pass
 
-            # ------------------------------------------------------------
-            # 🔥 新思路：彻底解决按钮识别问题 (黑名单机制 + 智能点击)
-            # ------------------------------------------------------------
+            purchase_btn = self._purchase_button(page)
+            with suppress(PlaywrightTimeoutError):
+                await purchase_btn.wait_for(state="visible", timeout=5000)
+            button_visible = await purchase_btn.is_visible()
+            if button_visible:
+                btn_text, container_text, disabled, aria_disabled = (
+                    await self._log_purchase_button_context(page, purchase_btn, url)
+                )
+                product_text = f"{btn_text}\n{container_text}"
+                button_disabled = disabled is not None or aria_disabled == "true"
+            else:
+                sidebar = page.locator(PRODUCT_SIDEBAR).first
+                panel = sidebar if await sidebar.is_visible() else page.locator("body")
+                product_text = await panel.inner_text(timeout=5000)
+                button_disabled = False
+                btn_text = ""
 
-            # 1. 尝试找到所有可能的“主按钮”
-            # Epic 按钮通常有 'purchase-cta-button' 这个 TestID
-            purchase_btn = page.locator("//button[@data-testid='purchase-cta-button']").first
+            # Epic can replace the purchase panel with a regional availability notice.
+            reason = _unavailable_reason(product_text)
+            if reason:
+                logger.error(f"Game {reason} - title='{game_title}' url='{url}'")
+                failed_urls.append(url)
+                continue
 
-            # 2. 如果没找到主按钮，尝试找“库中”状态
-            try:
-                if not await purchase_btn.is_visible(timeout=5000):
-                    # 再次检查是否在库中 (有时按钮不叫 purchase-cta，而是简单的 disabled button)
-                    all_text = (await page.locator("body").text_content() or "").upper()
-                    if any(marker in all_text for marker in owned_markers):
-                        logger.success(
-                            "Game already claimed / already in library (page text scan) - "
-                            f"title='{game_title}' url='{url}'"
-                        )
-                        continue
-                    logger.warning(f"Could not find any purchase button - {url=}")
-                    await self._capture_purchase_debug(page, "button_missing", url)
-                    failed_urls.append(url)
-                    continue
-            except Exception:
-                pass
-
-            # 3. 获取按钮上下文
-            btn_text, container_text, disabled, aria_disabled = (
-                await self._log_purchase_button_context(page, purchase_btn, url)
+            # Match whole visible labels so e.g. "Not owned" cannot confirm ownership.
+            labels = (
+                " ".join(line.upper().split()).rstrip(".") for line in product_text.splitlines()
             )
-            btn_text_upper = btn_text.upper()
-            container_text_upper = container_text.upper()
-
-            logger.debug(f"👉 Found Button: '{btn_text}'")
-
-            # 4. 黑名单检查：只有这些情况绝对不能点
-            # 如果是 'IN LIBRARY', 'OWNED', 'UNAVAILABLE', 'COMING SOON' -> 跳过
-            if disabled is not None or aria_disabled == "true":
-                logger.success(
-                    "Game already claimed / unavailable (purchase button disabled) - "
-                    f"title='{game_title}' text='{btn_text}' url='{url}'"
-                )
-                await self._capture_purchase_debug(page, "button_disabled", url)
+            if any(label in OWNERSHIP_LABELS for label in labels):
+                logger.success(f"Game already in library - title='{game_title}' url='{url}'")
                 continue
 
-            if any(marker in btn_text_upper for marker in owned_markers) or any(
-                marker in container_text_upper for marker in owned_markers
-            ):
-                logger.success(
-                    f"Game already claimed / already in library - title='{game_title}' text='{btn_text}' url='{url}'"
+            if not button_visible or button_disabled:
+                reason = "button_disabled" if button_disabled else "button_missing"
+                logger.error(
+                    f"Cannot confirm ownership ({reason}) - title='{game_title}' url='{url}'"
                 )
+                failed_urls.append(url)
+                with suppress(PlaywrightError):
+                    await self._capture_purchase_debug(page, reason, url)
                 continue
 
-            # 5. 白名单检查 (Add to Cart 特殊处理)
-            # 如果包含 'CART'，说明是加入购物车流程
-            if "CART" in btn_text_upper:
+            if "CART" in btn_text.upper():
                 logger.debug(f"🛒 Logic: Add To Cart - {url=}")
                 if not await self._click_purchase_button(page, purchase_btn, url):
                     failed_urls.append(url)
@@ -1606,9 +1602,6 @@ class EpicGames:
                 has_pending_cart_items = True
                 continue
 
-            # 6. 默认处理 (盲点逻辑)
-            # 只要不是黑名单，也不是购物车，统统当做 "Get/Purchase" 直接点击！
-            # 不管它写的是 'Get', 'Free', 'Purchase', 'Buy Now'，只要 API 说是免费的，我们就点！
             logger.debug(f"⚡️ Logic: Aggressive Click (Text: {btn_text}) - {url=}")
             if await EpicGames._is_device_not_supported_visible(page):
                 logger.warning(

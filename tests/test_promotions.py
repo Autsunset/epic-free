@@ -5,16 +5,22 @@ The shared HTTP client is replaced with a fake so the tests run without network;
 ``RUNTIME_DIR`` is redirected to a tmp dir so the debug cache write stays clean.
 """
 
+from unittest.mock import AsyncMock, Mock
+
 import pytest
 
 import epic_free.config as config
 import epic_free.http_client as http_client
+from epic_free.epic import store
 from epic_free.epic.promotions import get_promotions
 
 
 class _FakeResponse:
     def __init__(self, payload):
         self._payload = payload
+
+    def raise_for_status(self):
+        return self
 
     def json(self):
         return self._payload
@@ -120,3 +126,42 @@ async def test_fetch_failure_returns_empty(monkeypatch):
 
     monkeypatch.setattr(http_client, "get_async_client", _boom)
     assert await get_promotions() == []
+
+
+@pytest.fixture
+def agent():
+    page = Mock(url="https://store.epicgames.com/en-US/free-games")
+    agent = store.EpicAgent(page)
+    agent._goto_claim_page = AsyncMock()
+    agent._wait_for_claim_page_login_state = AsyncMock(return_value="true")
+    agent._sync_order_history = AsyncMock()
+    return agent
+
+
+async def test_fetch_timeout_fails_collection(agent, monkeypatch):
+    monkeypatch.setattr(http_client, "get_async_client", AsyncMock(side_effect=TimeoutError()))
+    with pytest.raises(RuntimeError, match="Failed to get promotions"):
+        await agent.collect_epic_games()
+
+
+async def test_malformed_feed_fails_collection(agent, patch_client):
+    patch_client({"data": {"unexpected": True}})
+    with pytest.raises(RuntimeError, match="Failed to get promotions"):
+        await agent.collect_epic_games()
+
+
+async def test_empty_feed_does_not_report_ownership(agent, patch_client, monkeypatch):
+    patch_client(_payload([]))
+    logger = Mock()
+    monkeypatch.setattr(store, "logger", logger)
+    await agent.collect_epic_games()
+    logger.success.assert_not_called()
+
+
+async def test_all_games_matched_by_order_history(agent, patch_client, monkeypatch):
+    patch_client(_payload([_free_element()]))
+    agent._orders = [Mock(namespace="ns")]
+    logger = Mock()
+    monkeypatch.setattr(store, "logger", logger)
+    await agent.collect_epic_games()
+    logger.success.assert_any_call("All week-free games are already in the library")

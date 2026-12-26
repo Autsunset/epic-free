@@ -28,8 +28,8 @@ def _is_discount_game(prot: dict) -> bool | None:
     return None
 
 
-async def get_promotions() -> List[PromotionGame]:
-    """Return this week's free (100%-off) games, or an empty list on failure."""
+async def get_promotions(*, raise_on_error: bool = False) -> List[PromotionGame]:
+    """Fetch free games. Collection runs need to distinguish a failed feed from an empty one."""
     promotions: List[PromotionGame] = []
 
     try:
@@ -41,8 +41,14 @@ async def get_promotions() -> List[PromotionGame]:
         # Epic's parameter is ``locale`` (the previous ``local`` was a typo and
         # was silently ignored, so the storefront fell back to its default).
         resp = await client.get(URL_PROMOTIONS, params={"locale": "zh-CN"})
+        resp.raise_for_status()
         data = resp.json()
+        elements = data["data"]["Catalog"]["searchStore"]["elements"]
+        if data.get("errors") or not isinstance(elements, list):
+            raise ValueError("Invalid Epic promotions feed")
     except Exception as err:
+        if raise_on_error:
+            raise RuntimeError(f"Failed to get promotions: {err!r}") from err
         logger.error("Failed to get promotions | err={!r}", err)
         return []
 
@@ -50,12 +56,6 @@ async def get_promotions() -> List[PromotionGame]:
         cache_key = RUNTIME_DIR.joinpath("promotions.json")
         cache_key.parent.mkdir(parents=True, exist_ok=True)
         cache_key.write_text(json.dumps(data, indent=2, ensure_ascii=False))
-
-    try:
-        elements = data["data"]["Catalog"]["searchStore"]["elements"]
-    except (KeyError, TypeError):
-        logger.error("Unexpected Epic promotions payload shape")
-        return []
 
     for e in elements:
         if not _is_discount_game(e):
