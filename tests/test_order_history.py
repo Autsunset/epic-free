@@ -148,3 +148,7 @@ async def test_history_used_for_initial_filter_and_checkout_verification(monkeyp
     )
     assert await EpicGames(page)._is_promotion_in_order_history(game)
     assert fetch.await_count == 2
+    game.id = "another-edition"
+    assert not await EpicGames(page)._is_promotion_in_order_history(game)
+    game.id = ""
+    assert await EpicGames(page)._is_promotion_in_order_history(game)

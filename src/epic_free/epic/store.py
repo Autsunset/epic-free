@@ -112,13 +112,19 @@ async def _fetch_order_history(page: Page) -> dict:
     return payload
 
 
+def _matches_promotion(item: OrderItem, promotion: PromotionGame) -> bool:
+    """A shared product namespace may contain several distinct editions."""
+    if promotion.id:
+        return item.offerId == promotion.id
+    return bool(promotion.namespace) and item.namespace == promotion.namespace
+
+
 class EpicAgent:
     def __init__(self, page: Page):
         self.page = page
         self.epic_games = EpicGames(self.page)
         self._promotions: List[PromotionGame] = []
         self._orders: List[OrderItem] = []
-        self._namespaces: List[str] = []
 
     def _needs_privacy_policy_correction(self) -> bool:
         return "/id/login/correction/privacy-policy" in self.page.url
@@ -231,10 +237,14 @@ class EpicAgent:
 
     async def _check_orders(self):
         await self._sync_order_history()
-        self._namespaces = self._namespaces or [order.namespace for order in self._orders]
         all_promotions = await get_promotions(raise_on_error=True)
-        claimed_promotions = [p for p in all_promotions if p.namespace in self._namespaces]
-        self._promotions = [p for p in all_promotions if p.namespace not in self._namespaces]
+        claimed_promotions = []
+        self._promotions = []
+        for promotion in all_promotions:
+            if any(_matches_promotion(item, promotion) for item in self._orders):
+                claimed_promotions.append(promotion)
+            else:
+                self._promotions.append(promotion)
 
         for promotion in claimed_promotions:
             logger.success(
@@ -1248,7 +1258,7 @@ class EpicGames:
                 if order.orderType != "PURCHASE":
                     continue
                 for item in order.items:
-                    if item.namespace == promotion.namespace or item.offerId == promotion.id:
+                    if _matches_promotion(item, promotion):
                         logger.success(
                             "Promotion found in order history - title='{}' namespace='{}' offer='{}'",
                             promotion.title,

@@ -160,8 +160,15 @@ async def test_empty_feed_does_not_report_ownership(agent, patch_client, monkeyp
 
 async def test_all_games_matched_by_order_history(agent, patch_client, monkeypatch):
     patch_client(_payload([_free_element()]))
-    agent._orders = [Mock(namespace="ns")]
+    agent._orders = [Mock(namespace="ns", offerId="abc")]
     logger = Mock()
     monkeypatch.setattr(store, "logger", logger)
     await agent.collect_epic_games()
     logger.success.assert_any_call("All week-free games are already in the library")
+
+
+async def test_different_offer_in_same_namespace_is_not_owned(agent, patch_client):
+    patch_client(_payload([_free_element()]))
+    agent._orders = [Mock(namespace="ns", offerId="other-edition")]
+    await agent._check_orders()
+    assert [game.id for game in agent._promotions] == ["abc"]
