@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.2 - 2026-12-30
+
+### Fixed
+
+- Verify each promotion against purchase history by offer ID, falling back to
+  the product namespace only when the promotion has no offer ID. Handle Epic's
+  saved-account redirect and skip malformed order records individually.
+- When history cannot confirm an offer, accept only a single visible purchase
+  button reading exactly `In Library` on that offer's Epic product or bundle
+  page. Check the destination after navigation and support both the legacy
+  button and the new free-offer sidebar (#1).
+- Report unavailable offers, disabled claim actions and ambiguous buttons as
+  unconfirmed. Ignore library labels in descriptions, recommendations and
+  unrelated frames. Verify live checkout receipts within one visible dialog
+  or purchase frame.
+- Report promotion feed errors separately from an empty week or an
+  already-owned collection.
+
+### Changed
+
+- Upgrade the Docker image's Ubuntu Python 3.12 packages at build time and
+  require at least `3.12.3-1ubuntu0.19`.
+
 ## 0.5.1 - 2026-10-30
 
 ### Fixed
