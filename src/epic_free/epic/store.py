@@ -37,7 +37,7 @@ URL_ORDER_HISTORY = "https://www.epicgames.com/account/v2/payment/ajaxGetOrderHi
 ORDER_HISTORY_PATH = "/account/v2/payment/ajaxGetOrderHistory"
 
 
-PRODUCT_PATH = re.compile(r"/en-US/(?:p|bundles)/[A-Za-z0-9_-]+(?:/home)?/?")
+PRODUCT_PATH = re.compile(r"/(?:p|bundles)/[A-Za-z0-9_-]+(?:/home)?/?")
 PURCHASE_IFRAME_SELECTOR = (
     "//iframe[contains(@id, 'webPurchaseContainer') or contains(@src, 'purchase')]"
 )
@@ -61,9 +61,12 @@ def _product_path(url: str) -> str | None:
         return None
     if parts.scheme != "https" or parts.netloc != "store.epicgames.com":
         return None
-    if not PRODUCT_PATH.fullmatch(parts.path):
+    # Epic can remove the default locale during navigation. The route and slug
+    # still have to match the promotion, including product vs. bundle.
+    path = parts.path.removeprefix("/en-US")
+    if not PRODUCT_PATH.fullmatch(path):
         return None
-    return parts.path.rstrip("/")
+    return path.rstrip("/")
 
 
 def _on_product_page(page: Page, url: str) -> bool:

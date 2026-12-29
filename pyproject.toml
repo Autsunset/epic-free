@@ -1,6 +1,6 @@
 [project]
 name = "epic-free"
-version = "0.5.2"
+version = "0.5.3"
 description = "Gracefully claim weekly free games from the Epic Games Store (gemini/glm/openai)."
 readme = "README.md"
 license = "GPL-3.0-or-later"

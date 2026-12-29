@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.3 - 2026-12-30
+
+### Fixed
+
+- Accept Epic's redirect from `/en-US/p/<slug>` to `/p/<slug>` and the
+  equivalent bundle URLs. Verify the HTTPS origin, route and slug before
+  checking the purchase button or continuing a free claim.
+
 ## 0.5.2 - 2026-12-30
 
 ### Fixed

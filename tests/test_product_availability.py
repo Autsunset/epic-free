@@ -25,7 +25,9 @@ ORDER = {
 }
 
 
-def make_store(*, body="", button=None, container="", disabled=None, aria_disabled=None):
+def make_store(
+    *, body="", button=None, container="", disabled=None, aria_disabled=None, destination=None
+):
     attributes = {"disabled": disabled, "aria-disabled": aria_disabled}
     panel = SimpleNamespace(inner_text=AsyncMock(return_value=container))
     purchase = SimpleNamespace(
@@ -55,7 +57,7 @@ def make_store(*, body="", button=None, container="", disabled=None, aria_disabl
     }
 
     async def navigate(url, **kwargs):
-        page.url = url
+        page.url = destination if destination and url != URL_ORDER_HISTORY else url
         return SimpleNamespace(ok=True)
 
     page = SimpleNamespace(
@@ -132,8 +134,11 @@ async def test_unavailable_game_does_not_prevent_other_games_from_being_processe
     assert store._click_purchase_button.await_args.args[-1] == other.url
 
 
-async def test_free_get_button_ignores_unrelated_coming_soon(monkeypatch):
-    store = make_store(body="Base Game\nFree\nGet\nAdd-ons\nComing Soon", button="Get")
+@pytest.mark.parametrize("destination", [None, GAME.url.replace("/en-US/", "/")])
+async def test_free_get_button_ignores_unrelated_coming_soon(monkeypatch, destination):
+    store = make_store(
+        body="Base Game\nFree\nGet\nAdd-ons\nComing Soon", button="Get", destination=destination
+    )
     monkeypatch.setattr(
         EpicGames, "_is_device_not_supported_visible", AsyncMock(return_value=False)
     )
@@ -256,18 +261,28 @@ async def test_untrusted_promotion_is_never_visited(url):
     assert all(call.args[0] == URL_ORDER_HISTORY for call in store.page.goto.await_args_list)
 
 
+@pytest.mark.parametrize("kind", ["p", "bundles"])
+async def test_epic_can_drop_the_locale_on_the_same_offer(kind):
+    game = GAME.model_copy(update={"url": GAME.url.replace("/p/", f"/{kind}/")})
+    product = game.url.replace("/en-US/", "/")
+    store = make_store(button="In Library", destination=f"{product}/?lang=en-US")
+    assert await store.add_promotion_to_cart(store.page, [game]) == (False, 0, [])
+    assert await store._is_claimed_state(store.page, game.url)
+    assert await store._finalize_unconfirmed_checkout(store.page, game)
+    store._click_purchase_button.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "destination",
-    ["https://store.epicgames.com/en-US/p/other", "https://other.example/en-US/p/game"],
+    [
+        "https://store.epicgames.com/en-US/p/other",
+        "https://store.epicgames.com/p/other",
+        "https://store.epicgames.com/bundles/skull-and-bones--deluxe-edition",
+        "https://other.example/en-US/p/game",
+    ],
 )
 async def test_redirect_cannot_prove_ownership_of_another_product(destination):
-    store = make_store(button="In Library")
-
-    async def redirect(url, **kwargs):
-        store.page.url = destination if url == GAME.url else url
-        return SimpleNamespace(ok=True)
-
-    store.page.goto.side_effect = redirect
+    store = make_store(button="In Library", destination=destination)
     assert await store.add_promotion_to_cart(store.page, [GAME]) == (False, 0, [GAME.url])
     assert not await store._finalize_unconfirmed_checkout(store.page, GAME)
     assert not await store._is_claimed_state(store.page, GAME.url)
