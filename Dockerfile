@@ -26,6 +26,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # System packages: xvfb for headless rendering, tini as PID 1, helpers.
 RUN apt-get update -y && \
+    apt-get install -y --only-upgrade --no-install-recommends \
+        python3.12 python3.12-minimal libpython3.12-minimal libpython3.12-stdlib && \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' python3.12)" ge 3.12.3-1ubuntu0.19 && \
     apt-get install -y --no-install-recommends \
         xvfb \
         tini \
