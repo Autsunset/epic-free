@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import re
 import time
 from contextlib import suppress
 from typing import List
@@ -14,7 +15,7 @@ from urllib.parse import urlsplit
 from hcaptcha_challenger.agent import AgentV
 from loguru import logger
 from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import Frame, Page
+from playwright.async_api import Frame, Locator, Page
 from playwright.async_api import expect, TimeoutError, FrameLocator
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt
@@ -36,24 +37,49 @@ URL_ORDER_HISTORY = "https://www.epicgames.com/account/v2/payment/ajaxGetOrderHi
 ORDER_HISTORY_PATH = "/account/v2/payment/ajaxGetOrderHistory"
 
 
-URL_PRODUCT_PAGE = "https://store.epicgames.com/en-US/p/"
-URL_PRODUCT_BUNDLES = "https://store.epicgames.com/en-US/bundles/"
+PRODUCT_PATH = re.compile(r"/en-US/(?:p|bundles)/[A-Za-z0-9_-]+(?:/home)?/?")
 PURCHASE_IFRAME_SELECTOR = (
     "//iframe[contains(@id, 'webPurchaseContainer') or contains(@src, 'purchase')]"
 )
+CHECKOUT_DIALOG = (
+    'dialog:visible, [role="dialog"]:visible, [aria-modal="true"]:visible, '
+    '[data-testid*="order-confirmation"]:visible'
+)
 CHECKOUT_BUTTON_TEXTS = ("PLACE ORDER", "ADD TO LIBRARY")
 PRODUCT_SIDEBAR = 'main section[class*="sidebar" i]:visible'
-OWNERSHIP_LABELS = {
-    "IN LIBRARY",
-    "OWNED",
-    "IN YOUR LIBRARY",
-    "ALREADY OWNED",
-    "VIEW IN LIBRARY",
-    "GO TO LIBRARY",
-    "YOU OWN THIS GAME",
-    "YOU ALREADY OWN THIS GAME",
-}
+LIBRARY_BUTTON_TEXT = "In Library"
+CART_BUTTON_TEXTS = {"ADD TO CART", "IN CART", "VIEW IN CART"}
+CLAIM_BUTTON_TEXTS = {"GET", "FREE", "ADD TO LIBRARY", "CHECK OUT"}
 PurchaseContainer = FrameLocator | Frame | Page
+
+
+def _product_path(url: str) -> str | None:
+    """Only accept storefront product and bundle routes produced by the promotions feed."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme != "https" or parts.netloc != "store.epicgames.com":
+        return None
+    if not PRODUCT_PATH.fullmatch(parts.path):
+        return None
+    return parts.path.rstrip("/")
+
+
+def _on_product_page(page: Page, url: str) -> bool:
+    expected = _product_path(url)
+    return expected is not None and _product_path(page.url) == expected
+
+
+def _has_order_receipt(text: str) -> bool:
+    confirmation = ("THANKS FOR YOUR ORDER", "THANK YOU FOR YOUR ORDER", "ORDER CONFIRMED")
+    details = (
+        "ORDER NUMBER",
+        "READY TO INSTALL YOUR PRODUCT",
+        "CONTINUE BROWSING",
+        "DOWNLOAD LAUNCHER",
+    )
+    return any(label in text for label in confirmation) and any(label in text for label in details)
 
 
 def _unavailable_reason(text: str) -> str | None:
@@ -110,6 +136,18 @@ async def _fetch_order_history(page: Page) -> dict:
     if not isinstance(payload, dict) or not isinstance(payload.get("orders"), list):
         raise ValueError("Epic order history returned an invalid response")
     return payload
+
+
+def _purchased_items(payload: dict) -> list[OrderItem]:
+    items = []
+    for entry in payload["orders"]:
+        try:
+            order = Order(**entry)
+        except (TypeError, ValueError):
+            continue
+        if order.orderType == "PURCHASE":
+            items.extend(order.items)
+    return items
 
 
 def _matches_promotion(item: OrderItem, promotion: PromotionGame) -> bool:
@@ -220,20 +258,10 @@ class EpicAgent:
     async def _sync_order_history(self):
         if self._orders:
             return
-        completed_orders: List[OrderItem] = []
         try:
-            data = await _fetch_order_history(self.page)
-            for _order in data["orders"]:
-                order = Order(**_order)
-                if order.orderType != "PURCHASE":
-                    continue
-                for item in order.items:
-                    if not item.namespace or len(item.namespace) != 32:
-                        continue
-                    completed_orders.append(item)
+            self._orders = _purchased_items(await _fetch_order_history(self.page))
         except Exception as err:
-            logger.warning(err)
-        self._orders = completed_orders
+            logger.warning("Order history unavailable, checking individual offers: {!r}", err)
 
     async def _check_orders(self):
         await self._sync_order_history()
@@ -321,30 +349,33 @@ class EpicGames:
         return "\n".join(filter(None, chunks))
 
     @staticmethod
-    def _purchase_button(page: Page):
+    def _purchase_button(page: Page) -> Locator:
         legacy = page.locator("button[data-testid='purchase-cta-button']:visible")
-        # The new storefront has no test id. Keep the free price and Get button
+        # The new storefront has no test id. Keep the free price and CTA
         # in the same product sidebar, away from paid add-ons and recommendations.
         free_price = page.get_by_text("Free", exact=True).filter(visible=True)
         sidebar = page.locator(PRODUCT_SIDEBAR).filter(has=free_price)
         get_button = sidebar.get_by_role("button", name="Get", exact=True)
-        return legacy.or_(get_button).first
+        library_button = sidebar.get_by_role("button", name=LIBRARY_BUTTON_TEXT, exact=True)
+        # Keep strict matching: multiple visible CTAs cannot identify this offer.
+        return legacy.or_(get_button.or_(library_button))
 
     @staticmethod
-    async def _purchase_button_text(page: Page) -> str:
+    async def _read_purchase_button(page: Page, *, wait_ms: int = 0) -> tuple[Locator, str]:
         purchase_btn = EpicGames._purchase_button(page)
-        with suppress(Exception):
-            if await purchase_btn.is_visible(timeout=500):
-                return await EpicGames._locator_visible_text(purchase_btn, timeout=1000)
-        return ""
+        with suppress(PlaywrightError):
+            if wait_ms:
+                await purchase_btn.wait_for(state="visible", timeout=wait_ms)
+            if await purchase_btn.is_visible():
+                text = await purchase_btn.inner_text(timeout=1000)
+                return purchase_btn, text.strip()
+        return purchase_btn, ""
 
     @staticmethod
-    async def _purchase_frame_text(page: Page) -> str:
+    async def _purchase_frame_text(page: Page, *, timeout: int | None = None) -> str:
         with suppress(Exception):
             purchase_frame_body = page.frame_locator(PURCHASE_IFRAME_SELECTOR).first.locator("body")
-            frame_text = await purchase_frame_body.inner_text()
-            if frame_text:
-                return " ".join(frame_text.upper().split())
+            return await EpicGames._locator_visible_text(purchase_frame_body, timeout=timeout)
         return ""
 
     @staticmethod
@@ -534,67 +565,25 @@ class EpicGames:
 
     @staticmethod
     async def _claim_state_reason(page: Page, url: str) -> str | None:
-        if URL_CART_SUCCESS in page.url:
+        current = urlsplit(page.url)._replace(query="", fragment="").geturl()
+        if current.rstrip("/") == URL_CART_SUCCESS:
             return "cart success URL"
 
-        combined_text = await EpicGames._combined_text(page)
-        button_text = await EpicGames._purchase_button_text(page)
-
-        visible_order_confirmation = [
-            page.get_by_text("Thanks for your order", exact=False),
-            page.get_by_text("Thank you for your order", exact=False),
-        ]
-        visible_order_supporting = [
-            page.get_by_text("Order number", exact=False),
-            page.get_by_text("Ready to install your product", exact=False),
-            page.get_by_text("Continue browsing", exact=False),
-            page.get_by_text("Download launcher", exact=False),
-        ]
-
-        if any(
-            [await EpicGames._is_locator_visible(locator) for locator in visible_order_confirmation]
-        ) and any(
-            [await EpicGames._is_locator_visible(locator) for locator in visible_order_supporting]
-        ):
-            return "visible checkout order confirmation modal"
-
-        order_popup_markers = [
-            ("THANK YOU FOR YOUR ORDER", "ORDER NUMBER"),
-            ("THANK YOU FOR YOUR ORDER", "READY TO INSTALL YOUR PRODUCT"),
-            ("THANKS FOR YOUR ORDER", "ORDER NUMBER"),
-            ("THANKS FOR YOUR ORDER", "READY TO INSTALL YOUR PRODUCT"),
-        ]
-        page_claim_markers = [
-            "ORDER CONFIRMED",
-            "IN LIBRARY",
-            "IN YOUR LIBRARY",
-            "VIEW IN LIBRARY",
-            "GO TO LIBRARY",
-        ]
-
-        for primary_marker, secondary_marker in order_popup_markers:
-            if primary_marker in combined_text and secondary_marker in combined_text:
-                return (
-                    f"checkout order confirmation markers '{primary_marker}' + '{secondary_marker}'"
-                )
-
-        if _unavailable_reason(button_text) or (
-            "UNAVAILABLE IN YOUR PLATFORM OR REGION" in combined_text
-        ):
+        if not _on_product_page(page, url):
             return None
 
-        if button_text in OWNERSHIP_LABELS:
-            return f"purchase button marker '{button_text}'"
+        # A live checkout can show a receipt before history catches up. Both
+        # pieces of evidence must belong to the same visible checkout surface.
+        for dialog in await page.locator(CHECKOUT_DIALOG).all():
+            if _has_order_receipt(await EpicGames._locator_visible_text(dialog, timeout=1000)):
+                return "visible checkout order confirmation modal"
+        if await EpicGames._is_locator_visible(page.locator(PURCHASE_IFRAME_SELECTOR)):
+            if _has_order_receipt(await EpicGames._purchase_frame_text(page, timeout=1000)):
+                return "checkout frame order confirmation"
 
-        if "GET" == button_text and "DEVICE NOT SUPPORTED" in combined_text:
-            logger.warning(
-                f"Page still shows Get and device modal text; claim is not complete - {url=}"
-            )
-
-        for marker in page_claim_markers:
-            if marker in combined_text and (marker == "ORDER CONFIRMED" or button_text != "GET"):
-                return f"page/frame marker '{marker}'"
-
+        _, button_text = await EpicGames._read_purchase_button(page)
+        if button_text == LIBRARY_BUTTON_TEXT and _on_product_page(page, url):
+            return "purchase button reads 'In Library'"
         return None
 
     @staticmethod
@@ -627,16 +616,31 @@ class EpicGames:
         logger.info(f"Saved purchase debug screenshot - reason={reason} url={url}")
 
     @staticmethod
-    async def _goto_product_page(page: Page, url: str, title: str, attempts: int = 3) -> bool:
+    async def _goto_product_page(
+        page: Page, url: str, title: str, attempts: int = 3, timeout_ms: int = 45000
+    ) -> bool:
+        if _product_path(url) is None:
+            logger.warning("Invalid Epic product URL for '{}'", title)
+            return False
         for attempt in range(1, attempts + 1):
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                if response is not None and not response.ok:
+                    logger.warning("Product page returned HTTP {} for '{}'", response.status, title)
+                    return False
                 with suppress(Exception):
                     await page.wait_for_load_state("networkidle", timeout=8000)
+                if not _on_product_page(page, url):
+                    logger.warning("Unexpected product page redirect for '{}'", title)
+                    return False
+                page_title = await page.title()
+                if "404" in page_title or "Page Not Found" in page_title:
+                    logger.error("Product page not found for '{}'", title)
+                    return False
                 return True
-            except TimeoutError as err:
+            except PlaywrightError as err:
                 logger.warning(
-                    "Product page navigation timed out ({}/{}) - title='{}' url='{}' err={}",
+                    "Product page navigation failed ({}/{}) - title='{}' url='{}' err={}",
                     attempt,
                     attempts,
                     title,
@@ -646,7 +650,7 @@ class EpicGames:
                 with suppress(Exception):
                     await page.evaluate("window.stop()")
 
-                if url.rstrip("/") in page.url.rstrip("/"):
+                if isinstance(err, TimeoutError) and _on_product_page(page, url):
                     purchase_btn = EpicGames._purchase_button(page)
                     body_text = ""
                     with suppress(Exception):
@@ -663,7 +667,8 @@ class EpicGames:
                     await page.wait_for_timeout(2000 * attempt)
                     continue
 
-        await EpicGames._capture_purchase_debug(page, "navigation_failed", url)
+        with suppress(PlaywrightError):
+            await EpicGames._capture_purchase_debug(page, "navigation_failed", url)
         return False
 
     @staticmethod
@@ -672,9 +677,6 @@ class EpicGames:
 
     @staticmethod
     async def _has_purchase_progress(page: Page, url: str) -> bool:
-        if URL_CART_SUCCESS in page.url:
-            return True
-
         if await EpicGames._is_claimed_state(page, url):
             return True
 
@@ -687,8 +689,8 @@ class EpicGames:
                 return True
 
         with suppress(Exception):
-            button_text = await EpicGames._purchase_button_text(page)
-            if any(marker in button_text for marker in ("IN CART", "VIEW IN CART", "CHECK OUT")):
+            _, button_text = await EpicGames._read_purchase_button(page)
+            if button_text.upper() in {"IN CART", "VIEW IN CART", "CHECK OUT"}:
                 return True
 
         for frame_text in await EpicGames._frame_texts(page):
@@ -839,11 +841,7 @@ class EpicGames:
         return False
 
     @staticmethod
-    async def _log_purchase_button_context(page: Page, purchase_btn, url: str):
-        btn_text = ""
-        with suppress(Exception):
-            btn_text = ((await purchase_btn.inner_text(timeout=1000)) or "").strip()
-
+    async def _log_purchase_button_context(purchase_btn: Locator, url: str, btn_text: str):
         disabled = None
         with suppress(Exception):
             disabled = await purchase_btn.get_attribute("disabled", timeout=1000)
@@ -881,7 +879,7 @@ class EpicGames:
             btn_class,
             container_text,
         )
-        return btn_text, container_text, disabled, aria_disabled
+        return container_text, disabled, aria_disabled
 
     @staticmethod
     async def _agree_license(page: Page):
@@ -1252,49 +1250,28 @@ class EpicGames:
             )
             return False
 
-        for order_payload in payload.get("orders", []):
-            with suppress(Exception):
-                order = Order(**order_payload)
-                if order.orderType != "PURCHASE":
-                    continue
-                for item in order.items:
-                    if _matches_promotion(item, promotion):
-                        logger.success(
-                            "Promotion found in order history - title='{}' namespace='{}' offer='{}'",
-                            promotion.title,
-                            promotion.namespace,
-                            promotion.id,
-                        )
-                        return True
-
-        return False
+        return any(_matches_promotion(item, promotion) for item in _purchased_items(payload))
 
     async def _finalize_unconfirmed_checkout(self, page: Page, promotion: PromotionGame) -> bool:
         url = promotion.url
-
-        await self._handle_device_not_supported_modal(page, url, timeout_ms=5000)
-        if await self._is_claimed_state(page, url):
-            logger.success(
-                f"🎉 Instant checkout confirmed claim state during final verification - {url=}"
-            )
-            return True
 
         if await self._is_promotion_in_order_history(promotion):
             logger.success(f"🎉 Instant checkout confirmed via order history - {url=}")
             return True
 
-        try:
-            await page.goto(url, wait_until="load", timeout=15000)
-            await page.wait_for_timeout(2500)
-        except Exception as reload_err:
-            logger.warning(f"Final instant checkout page revisit failed: {reload_err}")
-            await self._capture_purchase_debug(page, "instant_checkout_final_reload_failed", url)
+        # Revisit this offer in the authenticated page. Checkout messages, other
+        # games and disabled controls are not evidence of storefront ownership.
+        if not await self._goto_product_page(
+            page, url, promotion.title, attempts=1, timeout_ms=15000
+        ):
             return False
 
-        if await self._is_claimed_state(page, url):
-            logger.success(f"🎉 Instant checkout confirmed claim state after final reload - {url=}")
+        _, button_text = await self._read_purchase_button(page, wait_ms=5000)
+        if button_text == LIBRARY_BUTTON_TEXT and _on_product_page(page, url):
+            logger.success("Storefront purchase button confirms library ownership - {}", url)
             return True
 
+        # The order may have appeared while the storefront was loading.
         if await self._is_promotion_in_order_history(promotion):
             logger.success(f"🎉 Instant checkout confirmed via order history after reload - {url=}")
             return True
@@ -1547,13 +1524,6 @@ class EpicGames:
                 failed_urls.append(url)
                 continue
 
-            # 404 检测
-            title = await page.title()
-            if "404" in title or "Page Not Found" in title:
-                logger.error(f"❌ Invalid URL (404 Page): {url}")
-                failed_urls.append(url)
-                continue
-
             # 处理年龄限制弹窗
             try:
                 continue_btn = page.locator("//button//span[text()='Continue']")
@@ -1562,22 +1532,21 @@ class EpicGames:
             except Exception:
                 pass
 
-            purchase_btn = self._purchase_button(page)
-            with suppress(PlaywrightTimeoutError):
-                await purchase_btn.wait_for(state="visible", timeout=5000)
-            button_visible = await purchase_btn.is_visible()
-            if button_visible:
-                btn_text, container_text, disabled, aria_disabled = (
-                    await self._log_purchase_button_context(page, purchase_btn, url)
+            purchase_btn, btn_text = await self._read_purchase_button(page, wait_ms=5000)
+            if not _on_product_page(page, url):
+                failed_urls.append(url)
+                continue
+            if btn_text:
+                container_text, disabled, aria_disabled = await self._log_purchase_button_context(
+                    purchase_btn, url, btn_text
                 )
                 product_text = f"{btn_text}\n{container_text}"
                 button_disabled = disabled is not None or aria_disabled == "true"
             else:
                 sidebar = page.locator(PRODUCT_SIDEBAR).first
                 panel = sidebar if await sidebar.is_visible() else page.locator("body")
-                product_text = await panel.inner_text(timeout=5000)
+                product_text = await self._locator_visible_text(panel, timeout=5000)
                 button_disabled = False
-                btn_text = ""
 
             # Epic can replace the purchase panel with a regional availability notice.
             reason = _unavailable_reason(product_text)
@@ -1586,16 +1555,15 @@ class EpicGames:
                 failed_urls.append(url)
                 continue
 
-            # Match whole visible labels so e.g. "Not owned" cannot confirm ownership.
-            labels = (
-                " ".join(line.upper().split()).rstrip(".") for line in product_text.splitlines()
-            )
-            if any(label in OWNERSHIP_LABELS for label in labels):
+            if btn_text == LIBRARY_BUTTON_TEXT:
                 logger.success(f"Game already in library - title='{game_title}' url='{url}'")
                 continue
 
-            if not button_visible or button_disabled:
-                reason = "button_disabled" if button_disabled else "button_missing"
+            action = btn_text.upper()
+            if button_disabled or action not in (CART_BUTTON_TEXTS | CLAIM_BUTTON_TEXTS):
+                reason = "button_unknown" if btn_text else "button_missing"
+                if button_disabled:
+                    reason = "button_disabled"
                 logger.error(
                     f"Cannot confirm ownership ({reason}) - title='{game_title}' url='{url}'"
                 )
@@ -1604,7 +1572,7 @@ class EpicGames:
                     await self._capture_purchase_debug(page, reason, url)
                 continue
 
-            if "CART" in btn_text.upper():
+            if action in CART_BUTTON_TEXTS:
                 logger.debug(f"🛒 Logic: Add To Cart - {url=}")
                 if not await self._click_purchase_button(page, purchase_btn, url):
                     failed_urls.append(url)
